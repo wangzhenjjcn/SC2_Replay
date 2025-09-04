@@ -56,6 +56,8 @@ class ReplayRecord:
 	result: Optional[str]
 	duration: Optional[timedelta]
 	suspicious: bool = False
+	suspicious_player: Optional[str] = None
+	suspicious_reason: Optional[str] = None
 
 	def _fmt_dt(self, d: Optional[datetime]) -> str:
 		return d.strftime("%Y-%m-%d %H:%M:%S") if d else ""
@@ -76,6 +78,9 @@ class ReplayRecord:
 			self.result or "",
 			self._fmt_td(self.duration),
 			os.path.basename(self.file_path),
+			"是" if self.suspicious else "否",
+			self.suspicious_player or "",
+			self.suspicious_reason or "",
 		]
 
 
@@ -89,6 +94,9 @@ class ReplayTableModel(QAbstractTableModel):
 		"胜利/战败",
 		"游戏时长",
 		"文件名",
+		"是否可疑",
+		"可疑玩家",
+		"可疑原因",
 	]
 
 	def __init__(self, records: List[ReplayRecord]):
@@ -167,6 +175,36 @@ class ReplayTableModel(QAbstractTableModel):
 	def records(self) -> List[ReplayRecord]:
 		return self._records
 
+	def sort(self, column: int, order: Qt.SortOrder = Qt.AscendingOrder):  # type: ignore[override]
+		reverse = (order == Qt.DescendingOrder)
+		def sort_key(r: ReplayRecord):
+			if column == 0:
+				return r.match_time or datetime.min
+			elif column == 1:
+				return (r.match_type or "").lower()
+			elif column == 2:
+				return (r.map_name or "").lower()
+			elif column == 3:
+				return (r.player_a or "").lower()
+			elif column == 4:
+				return (r.player_b or "").lower()
+			elif column == 5:
+				return (r.result or "").lower()
+			elif column == 6:
+				return r.duration or timedelta(0)
+			elif column == 7:
+				return os.path.basename(r.file_path).lower()
+			elif column == 8:
+				return 1 if r.suspicious else 0
+			elif column == 9:
+				return (r.suspicious_player or "").lower()
+			elif column == 10:
+				return (r.suspicious_reason or "").lower()
+			return 0
+		self.layoutAboutToBeChanged.emit()
+		self._records.sort(key=sort_key, reverse=reverse)
+		self.layoutChanged.emit()
+
 
 def _safe_decode(name: object) -> Optional[str]:
 	if name is None:
@@ -217,22 +255,23 @@ def _derive_match_type(category: Optional[str], team_sizes: List[int]) -> Option
 	return None
 
 
-def _light_suspicion_scan_sc2reader(replay, path: Optional[str] = None) -> bool:
+def _light_suspicion_scan_sc2reader(replay, path: Optional[str] = None) -> Tuple[bool, Optional[str], Optional[str]]:
 	"""更严格的快速可疑检测，在扫描阶段使用：
 	- 仅在目标单位最近位置为新鲜数据（<=2s）时才判定
 	- 己方阵营（含队友）单位在近距离（半径14，时间窗15s）或摄像机近距（半径18，5s内）视作已知情
 	- 单位死亡后4s内，若死亡点在阵营单位3s/半径14或摄像机3s/半径18附近，视作已知情
 	- 仅对攻击/右键等目标型交互进行检测
 	若路径包含“err”，命中时会在同目录生成/追加 analysis.csv 以便调参。
+	返回: (是否可疑, 玩家名, 原因)
 	"""
 	try:
-		from typing import Dict, Tuple
+		from typing import Dict, Tuple as _Tuple
 		import csv, os
-		unit_pos: Dict[int, Tuple[float, float, int]] = {}
+		unit_pos: Dict[int, _Tuple[float, float, int]] = {}
 		unit_owner: Dict[int, str] = {}
 		player_units: Dict[str, set] = {}
 		unit_death_time: Dict[int, int] = {}
-		unit_death_pos: Dict[int, Tuple[float, float]] = {}
+		unit_death_pos: Dict[int, _Tuple[float, float]] = {}
 		player_team: Dict[str, int] = {}
 
 		# 初始化玩家集合与队伍映射
@@ -279,7 +318,7 @@ def _light_suspicion_scan_sc2reader(replay, path: Optional[str] = None) -> bool:
 						continue
 
 		# 记录最近摄像机位置
-		last_camera: Dict[str, Tuple[float, float, int]] = {}
+		last_camera: Dict[str, _Tuple[float, float, int]] = {}
 		for e in getattr(replay, 'events', []) or []:
 			sec = getattr(e, 'second', None)
 			if sec is None:
@@ -388,8 +427,8 @@ def _light_suspicion_scan_sc2reader(replay, path: Optional[str] = None) -> bool:
 										if dxx * dxx + dyy * dyy <= R2:
 											seen_death = True
 											break
-								if seen_death:
-									pass
+							if seen_death:
+								pass
 							else:
 								cam = last_camera.get(pname)
 								if cam is not None:
@@ -400,6 +439,7 @@ def _light_suspicion_scan_sc2reader(replay, path: Optional[str] = None) -> bool:
 											seen_death = True
 					# 若仍未见到，则判可疑并记录
 					if not (seen_units or seen_camera or seen_death):
+						reason = '对不可见单位进行攻击/右键指令'
 						_write_debug([
 							path or '', sec, pname, ename, ability_name or '',
 							'Y' if fresh else 'N',
@@ -407,10 +447,10 @@ def _light_suspicion_scan_sc2reader(replay, path: Optional[str] = None) -> bool:
 							'Y' if seen_camera else 'N',
 							'Y' if seen_death else 'N'
 						])
-						return True
-		return False
+						return True, pname, reason
+		return False, None, None
 	except Exception:
-		return False
+		return False, None, None
 
 
 def parse_replay(path: str) -> ReplayRecord:
@@ -461,7 +501,14 @@ def parse_replay(path: str) -> ReplayRecord:
 				duration = None
 
 			# suspicion quick check
-			suspicious = _light_suspicion_scan_sc2reader(replay, path)
+			suspicious, suspicious_player, suspicious_reason = _light_suspicion_scan_sc2reader(replay, path)
+			if suspicious:
+				suspicious_details = {
+					"player": suspicious_player,
+					"reason": suspicious_reason,
+				}
+			else:
+				suspicious_details = {}
 
 			return ReplayRecord(
 				file_path=path,
@@ -473,6 +520,8 @@ def parse_replay(path: str) -> ReplayRecord:
 				result=result,
 				duration=duration,
 				suspicious=suspicious,
+				suspicious_player=suspicious_details.get("player"),
+				suspicious_reason=suspicious_details.get("reason"),
 			)
 		except Exception:
 			pass
@@ -567,6 +616,7 @@ def parse_replay(path: str) -> ReplayRecord:
 
 	# Fallback 简化：未实现完整可疑检测
 	suspicious = False
+	suspicious_details = {}
 
 	return ReplayRecord(
 		file_path=path,
@@ -578,6 +628,8 @@ def parse_replay(path: str) -> ReplayRecord:
 		result=result,
 		duration=duration,
 		suspicious=suspicious,
+		suspicious_player=suspicious_details.get("player"),
+		suspicious_reason=suspicious_details.get("reason"),
 	)
 
 
@@ -644,7 +696,7 @@ class MainWindow(QMainWindow):
 		self.table.setContextMenuPolicy(Qt.CustomContextMenu)
 		self.table.customContextMenuRequested.connect(self._show_context_menu)
 		self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-		self.table.setSortingEnabled(False)
+		self.table.setSortingEnabled(True) # Enable sorting
 
 		root_layout.addLayout(toolbar)
 		root_layout.addWidget(self.table, 1)
@@ -803,7 +855,9 @@ class MainWindow(QMainWindow):
 					"胜利/战败": row[5],
 					"游戏时长": row[6],
 					"文件名": row[7],
-					"是否可疑": "是" if r.suspicious else "否",
+					"是否可疑": row[8],
+					"可疑玩家": row[9],
+					"可疑原因": row[10],
 				})
 			df = pd.DataFrame(rows)
 			df.to_excel(path, index=False)
