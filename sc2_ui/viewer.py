@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
 	QLabel,
 	QSplitter,
 	QWidget,
+	QSlider,
+	QComboBox,
 )
 
 try:
@@ -219,6 +221,8 @@ class ReplayEventWorker(QThread):
 			unit_pos: Dict[int, Tuple[float, float, int]] = {}
 			unit_owner: Dict[int, str] = {}
 			player_units: Dict[str, set] = {n: set() for n in names}
+			unit_death_time: Dict[int, int] = {}
+			unit_death_pos: Dict[int, Tuple[float, float]] = {}
 
 			for e in getattr(replay, 'tracker_events', []) or []:
 				ename = getattr(e, 'name', '')
@@ -236,11 +240,16 @@ class ReplayEventWorker(QThread):
 							player_units.setdefault(owner_name, set()).add(unit.id)
 				elif ename == 'UnitDiedEvent':
 					unit = getattr(e, 'unit', None)
+					dx = getattr(e, 'x', None)
+					dy = getattr(e, 'y', None)
 					if unit is not None:
 						unit_pos.pop(unit.id, None)
 						owner = unit_owner.pop(unit.id, None)
 						if owner and owner in player_units:
 							player_units[owner].discard(unit.id)
+						if dx is not None and dy is not None:
+							unit_death_time[unit.id] = sec
+							unit_death_pos[unit.id] = (float(dx), float(dy))
 				elif ename == 'UnitPositionsEvent':
 					# 批量位置更新
 					for pu in getattr(e, 'positions', []) or []:
@@ -292,7 +301,7 @@ class ReplayEventWorker(QThread):
 				if name in ('SelectionEvent', 'SetToHotkeyEvent', 'GetFromHotkeyEvent') and pname:
 					action_events.append(ActionEvent(sec, pname, name, 'Control'))
 
-				# 可疑检测：对敌方单位的目标型操作，但附近无己方单位、摄像机也未靠近
+				# 可疑检测：对敌方单位的目标型操作，但附近无己方单位、摄像机也未靠近，且单位最近位置有效
 				if pname and name in ('TargetUnitCommandEvent', 'AbilityTargetUnitEvent', 'RightClickEvent'):
 					target = getattr(e, 'target_unit', None) or getattr(e, 'target', None)
 					try:
@@ -306,40 +315,69 @@ class ReplayEventWorker(QThread):
 					attack_like = ('attack' in ab_name.lower()) or (name == 'RightClickEvent')
 					if uid is not None and owner and owner != pname and attack_like:
 						pos = unit_pos.get(uid)
-						if pos is not None:
-							x, y, tpos = pos
-							# 查找己方单位在最近N秒内是否靠近
-							N = 15
-							R2 = 14 * 14
-							seen = False
-							for u_my in player_units.get(pname, set()):
-								pinfo = unit_pos.get(u_my)
-								if pinfo is None:
-									continue
-								x2, y2, t2 = pinfo
-								if abs(t2 - sec) <= N:
-									dx = x2 - x; dy = y2 - y
-									if dx * dx + dy * dy <= R2:
+						# 位置若过旧（>3s），跳过判断，避免误报（无法确认当前是否可见）
+						if pos is None:
+							continue
+						x, y, tpos = pos
+						if abs(sec - tpos) > 3:
+							continue
+						# 查找己方单位在最近N秒内是否靠近
+						N = 15
+						R2 = 14 * 14
+						seen = False
+						for u_my in player_units.get(pname, set()):
+							pinfo = unit_pos.get(u_my)
+							if pinfo is None:
+								continue
+							x2, y2, t2 = pinfo
+							if abs(t2 - sec) <= N:
+								dx = x2 - x; dy = y2 - y
+								if dx * dx + dy * dy <= R2:
+									seen = True
+									break
+						# 摄像机靠近也视作知情
+						if not seen:
+							cam = last_camera.get(pname)
+							if cam is not None:
+								xc, yc, tc = cam
+								if abs(tc - sec) <= 5:
+									dx = xc - x; dy = yc - y
+									if dx * dx + dy * dy <= (18 * 18):
 										seen = True
-										break
-							# 摄像机靠近也视作知情
-							if not seen:
-								cam = last_camera.get(pname)
-								if cam is not None:
-									xc, yc, tc = cam
-									if abs(tc - sec) <= 5:
-										dx = xc - x; dy = yc - y
-										if dx * dx + dy * dy <= (18 * 18):
+						# 死亡可见：若该单位刚刚死亡且死亡点被己方单位或摄像机看到，则视作知情
+						if not seen and uid in unit_death_time:
+							dt = unit_death_time[uid]
+							if abs(sec - dt) <= 4 and uid in unit_death_pos:
+								dx, dy = unit_death_pos[uid]
+								# 单位靠近死亡点（3秒内、半径14）
+								for u_my in player_units.get(pname, set()):
+									pinfo = unit_pos.get(u_my)
+									if pinfo is None:
+										continue
+									x2, y2, t2 = pinfo
+									if abs(t2 - dt) <= 3:
+										dxx = x2 - dx; dyy = y2 - dy
+										if dxx * dxx + dyy * dyy <= R2:
 											seen = True
-							# 去重：同玩家短时间内的连续同类可疑操作只记录一次
-							if not seen:
-								desc = zh_ability(self._safe(getattr(e, 'ability_name', None)) or name)
-								unit_name = self._safe(getattr(getattr(e, 'target_unit', None), 'name', None)) or '敌方单位'
-								unit_name = zh_unit(unit_name)
-								if suspicious_events and suspicious_events[-1].player == pname and (sec - suspicious_events[-1].second) <= 8:
-									pass
-								else:
-									suspicious_events.append(SuspiciousEvent(sec, pname, f"对{unit_name}执行:{desc}", "疑似越视野目标操作"))
+											break
+								# 摄像机靠近死亡点（3秒内、半径18）
+								if not seen:
+									cam = last_camera.get(pname)
+									if cam is not None:
+										xc, yc, tc = cam
+										if abs(tc - dt) <= 3:
+											dxx = xc - dx; dyy = yc - dy
+											if dxx * dxx + dyy * dyy <= (18 * 18):
+												seen = True
+						# 去重：同玩家短时间内的连续同类可疑操作只记录一次
+						if not seen:
+							desc = zh_ability(self._safe(getattr(e, 'ability_name', None)) or name)
+							unit_name = self._safe(getattr(getattr(e, 'target_unit', None), 'name', None)) or '敌方单位'
+							unit_name = zh_unit(unit_name)
+							if suspicious_events and suspicious_events[-1].player == pname and (sec - suspicious_events[-1].second) <= 8:
+								pass
+							else:
+								suspicious_events.append(SuspiciousEvent(sec, pname, f"对{unit_name}执行:{desc}", "疑似越视野目标操作"))
 
 			# 排序
 			build_events.sort(key=lambda x: x.second)
@@ -353,6 +391,8 @@ class ReplayEventWorker(QThread):
 
 
 class ReplayViewerDialog(QDialog):
+	suspicious_detected = Signal(str, str, str)  # file_path, player, description
+
 	def __init__(self, file_path: str, parent=None):
 		super().__init__(parent)
 		self.file_path = file_path
@@ -361,34 +401,33 @@ class ReplayViewerDialog(QDialog):
 
 		self.progress = QProgressBar()
 		self.progress.setRange(0, 100)
+		self.progress.setTextVisible(False)  # 隐藏文字，让进度条更像滑块
 		self.label_time = QLabel("00:00 / 00:00")
 		self.btn_toggle = QPushButton("暂停")
+		self.speed_combo = QComboBox()
+		self.speed_combo.addItems(["1x", "2x", "4x"])
+		self.speed_combo.setCurrentText("1x")
 
 		self.table_build = QTableWidget(0, 3)
 		self.table_build.setHorizontalHeaderLabels(["时间", "玩家", "事件"])
-		self.table_build.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-		self.table_build.horizontalHeader().setStretchLastSection(True)
+		self.table_build.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
 		self.table_build.verticalHeader().setVisible(False)
-		self.table_build.resizeColumnsToContents()
 
 		self.table_actions = QTableWidget(0, 4)
 		self.table_actions.setHorizontalHeaderLabels(["时间", "玩家", "操作", "类型"])
-		self.table_actions.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-		self.table_actions.horizontalHeader().setStretchLastSection(True)
+		self.table_actions.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
 		self.table_actions.verticalHeader().setVisible(False)
-		self.table_actions.resizeColumnsToContents()
 
 		self.table_susp = QTableWidget(0, 3)
 		self.table_susp.setHorizontalHeaderLabels(["时间", "玩家", "可疑原因"])
-		self.table_susp.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-		self.table_susp.horizontalHeader().setStretchLastSection(True)
+		self.table_susp.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
 		self.table_susp.verticalHeader().setVisible(False)
-		self.table_susp.resizeColumnsToContents()
 
 		layout = QVBoxLayout(self)
 		ctrl = QHBoxLayout()
 		ctrl.addWidget(self.progress, 1)
 		ctrl.addWidget(self.label_time)
+		ctrl.addWidget(self.speed_combo)
 		ctrl.addWidget(self.btn_toggle)
 		layout.addLayout(ctrl)
 
@@ -415,6 +454,10 @@ class ReplayViewerDialog(QDialog):
 		layout.addWidget(splitter, 1)
 
 		self.btn_toggle.clicked.connect(self.toggle_play)
+		self.progress.mousePressEvent = self._progress_mouse_press
+		self.progress.mouseMoveEvent = self._progress_mouse_move
+		self.progress.mouseReleaseEvent = self._progress_mouse_release
+		self.speed_combo.currentTextChanged.connect(self._on_speed_changed)
 
 		self._build_events: List[BuildEvent] = []
 		self._action_events: List[ActionEvent] = []
@@ -424,6 +467,8 @@ class ReplayViewerDialog(QDialog):
 		self._cur_seconds: float = 0.0
 		self._i_build = 0
 		self._i_action = 0
+		self._progress_dragging = False
+		self._base_interval = 200
 
 		# Auto-scroll behavior for actions/build/suspicious tables
 		self._auto_scroll_actions: bool = True
@@ -443,13 +488,75 @@ class ReplayViewerDialog(QDialog):
 		self.table_susp.viewport().installEventFilter(self)
 
 		self.timer = QTimer(self)
-		self.timer.setInterval(200)
+		self.timer.setInterval(self._base_interval)
 		self.timer.timeout.connect(self._tick)
 
 		self.worker = ReplayEventWorker(self.file_path)
 		self.worker.finished_ok.connect(self._on_parsed)
 		self.worker.error.connect(self._on_error)
 		self.worker.start()
+
+	def _progress_mouse_press(self, event):
+		if event.button() == Qt.LeftButton:
+			self._progress_dragging = True
+			self._update_progress_from_mouse(event)
+
+	def _progress_mouse_move(self, event):
+		if self._progress_dragging and self._total_seconds > 0:
+			self._update_progress_from_mouse(event)
+
+	def _progress_mouse_release(self, event):
+		self._progress_dragging = False
+
+	def _update_progress_from_mouse(self, event):
+		if self._total_seconds <= 0:
+			return
+		# 计算鼠标在进度条上的相对位置
+		rect = self.progress.rect()
+		x = event.x()
+		if x < 0:
+			x = 0
+		elif x > rect.width():
+			x = rect.width()
+		
+		# 计算目标时间
+		ratio = x / rect.width()
+		target_seconds = ratio * self._total_seconds
+		self._cur_seconds = target_seconds
+		
+		# 重新定位事件索引
+		self._i_build = 0
+		self._i_action = 0
+		for i, ev in enumerate(self._build_events):
+			if ev.second > target_seconds:
+				break
+			self._i_build = i + 1
+		for i, ev in enumerate(self._action_events):
+			if ev.second > target_seconds:
+				break
+			self._i_action = i + 1
+		
+		# 清空表格并重新填充到当前位置
+		self._refresh_tables_to_current()
+		# 更新进度条显示
+		self.progress.setValue(int(ratio * 100))
+
+
+
+	def _on_speed_changed(self, speed_text: str):
+		speed = float(speed_text.replace('x', ''))
+		self.timer.setInterval(int(self._base_interval / speed))
+
+	def _refresh_tables_to_current(self):
+		# 清空表格
+		self.table_build.setRowCount(0)
+		self.table_actions.setRowCount(0)
+		# 重新填充到当前位置
+		for ev in self._build_events[:self._i_build]:
+			self._append_build_row(ev)
+		for ev in self._action_events[:self._i_action]:
+			self._append_action_row(ev)
+		self._update_time_label()
 
 	def toggle_play(self):
 		if self.timer.isActive():
@@ -482,9 +589,8 @@ class ReplayViewerDialog(QDialog):
 				it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
 				it.setBackground(QColor('#ffcccc'))
 				self.table_susp.setItem(row, items.index(it), it)
-		self.table_build.resizeColumnsToContents()
-		self.table_actions.resizeColumnsToContents()
-		self.table_susp.resizeColumnsToContents()
+			# 发送可疑事件信号给主窗口
+			self.suspicious_detected.emit(self.file_path, ev.player, ev.description)
 		if self._auto_scroll_susp:
 			self.table_susp.scrollToBottom()
 
@@ -503,7 +609,8 @@ class ReplayViewerDialog(QDialog):
 		cur = int(self._cur_seconds)
 		total = max(1, int(self._total_seconds))
 		self.label_time.setText(f"{self._fmt_time(cur)} / {self._fmt_time(total)}")
-		self.progress.setValue(int(cur * 100 / total))
+		if not self._progress_dragging:
+			self.progress.setValue(int(cur * 100 / total))
 
 	def _append_build_row(self, ev: BuildEvent):
 		row = self.table_build.rowCount()
