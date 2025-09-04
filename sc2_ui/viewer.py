@@ -3,7 +3,7 @@ import traceback
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Dict
 
-from PySide6.QtCore import Qt, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QThread, Signal, QTimer, QEvent
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
 	QDialog,
@@ -15,12 +15,136 @@ from PySide6.QtWidgets import (
 	QTableWidgetItem,
 	QHeaderView,
 	QLabel,
+	QSplitter,
+	QWidget,
 )
 
 try:
 	import sc2reader  # type: ignore
 except Exception:
 	sc2reader = None  # type: ignore
+
+
+# 基础中文映射（不全，未知则回退原文）
+UNIT_ZH: Dict[str, str] = {
+	"SCV": "SCV 采矿车",
+	"Marine": "陆战队员",
+	"Marauder": "掠夺者",
+	"Reaper": "收割者",
+	"Hellion": "地狱火战车",
+	"SiegeTank": "攻城坦克",
+	"Thor": "雷神",
+	"Medivac": "医疗运输机",
+	"Viking": "维京战机",
+	"Banshee": "女妖战机",
+	"Raven": "渡鸦",
+	"Battlecruiser": "战列巡航舰",
+	"Probe": "探机",
+	"Zealot": "狂热者",
+	"Stalker": "追猎者",
+	"Sentry": "哨兵",
+	"Adept": "使徒",
+	"Immortal": "不朽者",
+	"Colossus": "巨像",
+	"Archon": "执政官",
+	"Oracle": "神谕者",
+	"Phoenix": "凤凰",
+	"VoidRay": "虚空辉光舰",
+	"Carrier": "航母",
+	"Tempest": "风暴战舰",
+	"Drone": "工蜂",
+	"Zergling": "小狗",
+	"Baneling": "爆虫",
+	"Roach": "蟑螂",
+	"Hydralisk": "刺蛇",
+	"Lurker": "潜伏者",
+	"Mutalisk": "异龙",
+	"Corruptor": "腐化者",
+	"BroodLord": "虫后母舰",
+	"Viper": "蝰蛇",
+	"Ultralisk": "雷兽",
+	"Overlord": "主宰",
+	"Queen": "虫后",
+}
+BUILDING_ZH: Dict[str, str] = {
+	"CommandCenter": "指挥中心",
+	"OrbitalCommand": "轨道指挥中心",
+	"PlanetaryFortress": "行星要塞",
+	"SupplyDepot": "补给站",
+	"Barracks": "兵营",
+	"Factory": "工厂",
+	"Starport": "星港",
+	"EngineeringBay": "工程站",
+	"Armory": "军械库",
+	"Bunker": "碉堡",
+	"Nexus": "水晶枢纽",
+	"Pylon": "水晶塔",
+	"Gateway": "传送门",
+	"CyberneticsCore": "机械控制核心",
+	"RoboticsFacility": "机械研究所",
+	"Stargate": "星门",
+	"Forge": "锻炉",
+	"TwilightCouncil": "暮光议会",
+	"TemplarArchives": "圣堂档案馆",
+	"FleetBeacon": "舰队信标",
+	"Hatchery": "主巢",
+	"Lair": "巢穴",
+	"Hive": "虫巢",
+	"SpawningPool": "母巢池",
+	"RoachWarren": "蟑螂巢",
+	"HydraliskDen": "刺蛇巢",
+	"BanelingNest": "爆虫巢",
+	"Spire": "尖塔",
+	"UltraliskCavern": "雷兽洞",
+	"EvolutionChamber": "进化腔",
+}
+UPGRADE_ZH: Dict[str, str] = {
+	"Stimpack": "兴奋剂",
+	"CombatShield": "作战护盾",
+	"ConcussiveShells": "迟滞弹头",
+	"Blink": "折跃",
+	"Charge": "冲锋",
+	"ExtendedThermalLance": "长热能枪",
+	"CentrifugalHooks": "向心钩爪",
+	"Burrow": "潜地",
+	"GroovedSpines": "加长棘刺",
+}
+ABILITY_ZH: Dict[str, str] = {
+	"Attack": "攻击",
+	"Move": "移动",
+	"Patrol": "巡逻",
+	"Stop": "停止",
+	"HoldPosition": "原地待命",
+	"Build": "建造",
+	"Train": "训练",
+	"Stimpack": "兴奋剂",
+}
+
+
+def zh_unit(name: Optional[str], is_building: bool = False) -> str:
+	if not name:
+		return ""
+	key = name.replace(" ", "")
+	if is_building:
+		return BUILDING_ZH.get(key, BUILDING_ZH.get(name, name))
+	return UNIT_ZH.get(key, UNIT_ZH.get(name, name))
+
+
+def zh_upgrade(name: Optional[str]) -> str:
+	if not name:
+		return ""
+	key = name.replace(" ", "")
+	return UPGRADE_ZH.get(key, UPGRADE_ZH.get(name, name))
+
+
+def zh_ability(name: Optional[str]) -> str:
+	if not name:
+		return ""
+	n = name.replace("_", " ")
+	for k, v in ABILITY_ZH.items():
+		if k.lower() in n.lower():
+			return v
+	return n
 
 
 @dataclass
@@ -126,7 +250,8 @@ class ReplayEventWorker(QThread):
 						except Exception:
 							continue
 
-			# 解析玩家事件
+			# 解析玩家事件，记录摄像机位置
+			last_camera: Dict[str, Tuple[float, float, int]] = {}
 			for e in replay.events:
 				sec = getattr(e, 'second', None)
 				if sec is None:
@@ -138,6 +263,12 @@ class ReplayEventWorker(QThread):
 					pname = str(p.name)
 
 				name = getattr(e, 'name', '')
+				# 记录摄像机更新（名称在不同版本中可能不同，尽量兼容）
+				if name in ('CameraEvent', 'CameraUpdateEvent') and pname:
+					x = getattr(e, 'x', None); y = getattr(e, 'y', None)
+					if x is not None and y is not None:
+						last_camera[pname] = (float(x), float(y), sec)
+
 				# Build related events
 				if name in ('UnitBornEvent', 'UnitInitEvent', 'UnitDoneEvent'):
 					unit_name = getattr(e, 'unit_type_name', None) or getattr(getattr(e, 'unit', None), 'name', None)
@@ -146,21 +277,22 @@ class ReplayEventWorker(QThread):
 					if name in ('UnitInitEvent', 'UnitDoneEvent'):
 						etype = 'Building'
 					if pname:
-						build_events.append(BuildEvent(sec, pname, f"{unit_name}", etype))
+						cn = zh_unit(unit_name, is_building=(etype == 'Building'))
+						build_events.append(BuildEvent(sec, pname, f"{cn}", etype))
 				elif name == 'UpgradeCompleteEvent':
 					upg = self._safe(getattr(e, 'upgrade_type_name', None)) or '升级'
 					if pname:
-						build_events.append(BuildEvent(sec, pname, f"{upg}", 'Upgrade'))
+						build_events.append(BuildEvent(sec, pname, f"{zh_upgrade(upg)}", 'Upgrade'))
 
 				# Player actions (abilities)
 				ability_name = getattr(e, 'ability_name', None)
 				if ability_name and pname:
-					action_events.append(ActionEvent(sec, pname, self._safe(ability_name) or '能力', 'Ability'))
+					action_events.append(ActionEvent(sec, pname, zh_ability(self._safe(ability_name) or '能力'), 'Ability'))
 				# Selection/Camera etc
 				if name in ('SelectionEvent', 'SetToHotkeyEvent', 'GetFromHotkeyEvent') and pname:
 					action_events.append(ActionEvent(sec, pname, name, 'Control'))
 
-				# 可疑检测：对敌方单位的目标型操作，但附近无己方单位，疑似越视野
+				# 可疑检测：对敌方单位的目标型操作，但附近无己方单位、摄像机也未靠近
 				if pname and name in ('TargetUnitCommandEvent', 'AbilityTargetUnitEvent', 'RightClickEvent'):
 					target = getattr(e, 'target_unit', None) or getattr(e, 'target', None)
 					try:
@@ -169,13 +301,16 @@ class ReplayEventWorker(QThread):
 					except Exception:
 						uid = None
 						owner = None
-					if uid is not None and owner and owner != pname:
+					# 过滤：只对可能为攻击/指向敌方的交互进行检测
+					ab_name = self._safe(ability_name) or ''
+					attack_like = ('attack' in ab_name.lower()) or (name == 'RightClickEvent')
+					if uid is not None and owner and owner != pname and attack_like:
 						pos = unit_pos.get(uid)
 						if pos is not None:
 							x, y, tpos = pos
 							# 查找己方单位在最近N秒内是否靠近
-							N = 10
-							R2 = 12 * 12
+							N = 15
+							R2 = 14 * 14
 							seen = False
 							for u_my in player_units.get(pname, set()):
 								pinfo = unit_pos.get(u_my)
@@ -187,10 +322,24 @@ class ReplayEventWorker(QThread):
 									if dx * dx + dy * dy <= R2:
 										seen = True
 										break
+							# 摄像机靠近也视作知情
 							if not seen:
-								desc = self._safe(getattr(e, 'ability_name', None)) or name
+								cam = last_camera.get(pname)
+								if cam is not None:
+									xc, yc, tc = cam
+									if abs(tc - sec) <= 5:
+										dx = xc - x; dy = yc - y
+										if dx * dx + dy * dy <= (18 * 18):
+											seen = True
+							# 去重：同玩家短时间内的连续同类可疑操作只记录一次
+							if not seen:
+								desc = zh_ability(self._safe(getattr(e, 'ability_name', None)) or name)
 								unit_name = self._safe(getattr(getattr(e, 'target_unit', None), 'name', None)) or '敌方单位'
-								suspicious_events.append(SuspiciousEvent(sec, pname, f"对{unit_name}执行:{desc}", "疑似越视野目标操作"))
+								unit_name = zh_unit(unit_name)
+								if suspicious_events and suspicious_events[-1].player == pname and (sec - suspicious_events[-1].second) <= 8:
+									pass
+								else:
+									suspicious_events.append(SuspiciousEvent(sec, pname, f"对{unit_name}执行:{desc}", "疑似越视野目标操作"))
 
 			# 排序
 			build_events.sort(key=lambda x: x.second)
@@ -208,7 +357,7 @@ class ReplayViewerDialog(QDialog):
 		super().__init__(parent)
 		self.file_path = file_path
 		self.setWindowTitle(f"回放查看 - {os.path.basename(file_path)}")
-		self.resize(1100, 780)
+		self.resize(1200, 800)
 
 		self.progress = QProgressBar()
 		self.progress.setRange(0, 100)
@@ -217,18 +366,24 @@ class ReplayViewerDialog(QDialog):
 
 		self.table_build = QTableWidget(0, 3)
 		self.table_build.setHorizontalHeaderLabels(["时间", "玩家", "事件"])
-		self.table_build.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+		self.table_build.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+		self.table_build.horizontalHeader().setStretchLastSection(True)
 		self.table_build.verticalHeader().setVisible(False)
+		self.table_build.resizeColumnsToContents()
 
 		self.table_actions = QTableWidget(0, 4)
 		self.table_actions.setHorizontalHeaderLabels(["时间", "玩家", "操作", "类型"])
-		self.table_actions.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+		self.table_actions.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+		self.table_actions.horizontalHeader().setStretchLastSection(True)
 		self.table_actions.verticalHeader().setVisible(False)
+		self.table_actions.resizeColumnsToContents()
 
 		self.table_susp = QTableWidget(0, 3)
 		self.table_susp.setHorizontalHeaderLabels(["时间", "玩家", "可疑原因"])
-		self.table_susp.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+		self.table_susp.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+		self.table_susp.horizontalHeader().setStretchLastSection(True)
 		self.table_susp.verticalHeader().setVisible(False)
+		self.table_susp.resizeColumnsToContents()
 
 		layout = QVBoxLayout(self)
 		ctrl = QHBoxLayout()
@@ -236,12 +391,28 @@ class ReplayViewerDialog(QDialog):
 		ctrl.addWidget(self.label_time)
 		ctrl.addWidget(self.btn_toggle)
 		layout.addLayout(ctrl)
-		layout.addWidget(QLabel("建造顺序"))
-		layout.addWidget(self.table_build, 1)
-		layout.addWidget(QLabel("玩家操作"))
-		layout.addWidget(self.table_actions, 1)
-		layout.addWidget(QLabel("可疑操作（红色标记）"))
-		layout.addWidget(self.table_susp, 1)
+
+		# main splitter: left (build + suspicious) | right (actions)
+		splitter = QSplitter(Qt.Horizontal)
+
+		left = QWidget()
+		left_layout = QVBoxLayout(left)
+		left_layout.addWidget(QLabel("建造顺序"))
+		left_layout.addWidget(self.table_build, 1)
+		left_layout.addWidget(QLabel("可疑操作（红色标记）"))
+		left_layout.addWidget(self.table_susp, 1)
+
+		right = QWidget()
+		right_layout = QVBoxLayout(right)
+		right_layout.addWidget(QLabel("玩家操作"))
+		right_layout.addWidget(self.table_actions, 1)
+
+		splitter.addWidget(left)
+		splitter.addWidget(right)
+		splitter.setStretchFactor(0, 1)
+		splitter.setStretchFactor(1, 2)
+
+		layout.addWidget(splitter, 1)
 
 		self.btn_toggle.clicked.connect(self.toggle_play)
 
@@ -253,6 +424,23 @@ class ReplayViewerDialog(QDialog):
 		self._cur_seconds: float = 0.0
 		self._i_build = 0
 		self._i_action = 0
+
+		# Auto-scroll behavior for actions/build/suspicious tables
+		self._auto_scroll_actions: bool = True
+		self._auto_scroll_build: bool = True
+		self._auto_scroll_susp: bool = True
+		sb_a = self.table_actions.verticalScrollBar()
+		sb_b = self.table_build.verticalScrollBar()
+		sb_s = self.table_susp.verticalScrollBar()
+		sb_a.sliderPressed.connect(lambda: self._disable_auto_scroll('a'))
+		sb_b.sliderPressed.connect(lambda: self._disable_auto_scroll('b'))
+		sb_s.sliderPressed.connect(lambda: self._disable_auto_scroll('s'))
+		sb_a.sliderReleased.connect(lambda: self._maybe_enable_auto_scroll('a'))
+		sb_b.sliderReleased.connect(lambda: self._maybe_enable_auto_scroll('b'))
+		sb_s.sliderReleased.connect(lambda: self._maybe_enable_auto_scroll('s'))
+		self.table_actions.viewport().installEventFilter(self)
+		self.table_build.viewport().installEventFilter(self)
+		self.table_susp.viewport().installEventFilter(self)
 
 		self.timer = QTimer(self)
 		self.timer.setInterval(200)
@@ -294,6 +482,11 @@ class ReplayViewerDialog(QDialog):
 				it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
 				it.setBackground(QColor('#ffcccc'))
 				self.table_susp.setItem(row, items.index(it), it)
+		self.table_build.resizeColumnsToContents()
+		self.table_actions.resizeColumnsToContents()
+		self.table_susp.resizeColumnsToContents()
+		if self._auto_scroll_susp:
+			self.table_susp.scrollToBottom()
 
 		self._update_time_label()
 		self.progress.setValue(0)
@@ -324,6 +517,8 @@ class ReplayViewerDialog(QDialog):
 			it.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
 			it.setBackground(self._player_colors.get(ev.player, QColor('#ffffff')))
 			self.table_build.setItem(row, items.index(it), it)
+		if self._auto_scroll_build:
+			self.table_build.scrollToBottom()
 
 	def _append_action_row(self, ev: ActionEvent):
 		row = self.table_actions.rowCount()
@@ -345,10 +540,51 @@ class ReplayViewerDialog(QDialog):
 		while self._i_build < len(self._build_events) and self._build_events[self._i_build].second <= cur:
 			self._append_build_row(self._build_events[self._i_build])
 			self._i_build += 1
+		appended_actions = False
 		while self._i_action < len(self._action_events) and self._action_events[self._i_action].second <= cur:
 			self._append_action_row(self._action_events[self._i_action])
 			self._i_action += 1
+			appended_actions = True
+		if appended_actions and self._auto_scroll_actions:
+			self.table_actions.scrollToBottom()
 		self._update_time_label()
 		if cur >= self._total_seconds:
 			self.timer.stop()
-			self.btn_toggle.setText("播放") 
+			self.btn_toggle.setText("播放")
+
+	def _disable_auto_scroll(self, which: str):
+		if which == 'a':
+			self._auto_scroll_actions = False
+		elif which == 'b':
+			self._auto_scroll_build = False
+		elif which == 's':
+			self._auto_scroll_susp = False
+
+	def _maybe_enable_auto_scroll(self, which: str):
+		if which == 'a':
+			sb = self.table_actions.verticalScrollBar()
+			if sb.value() >= sb.maximum():
+				self._auto_scroll_actions = True
+		elif which == 'b':
+			sb = self.table_build.verticalScrollBar()
+			if sb.value() >= sb.maximum():
+				self._auto_scroll_build = True
+		elif which == 's':
+			sb = self.table_susp.verticalScrollBar()
+			if sb.value() >= sb.maximum():
+				self._auto_scroll_susp = True
+
+	def eventFilter(self, obj, event):
+		if obj is self.table_actions.viewport():
+			if event.type() in (QEvent.Wheel, QEvent.MouseButtonPress, QEvent.MouseMove):
+				self._auto_scroll_actions = False
+				return False
+		if obj is self.table_build.viewport():
+			if event.type() in (QEvent.Wheel, QEvent.MouseButtonPress, QEvent.MouseMove):
+				self._auto_scroll_build = False
+				return False
+		if obj is self.table_susp.viewport():
+			if event.type() in (QEvent.Wheel, QEvent.MouseButtonPress, QEvent.MouseMove):
+				self._auto_scroll_susp = False
+				return False
+		return super().eventFilter(obj, event) 

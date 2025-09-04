@@ -7,7 +7,7 @@ from typing import List, Optional, Dict, Tuple
 from collections import defaultdict
 import concurrent.futures
 
-from PySide6.QtCore import Qt, QThread, Signal, QAbstractTableModel, QModelIndex
+from PySide6.QtCore import Qt, QThread, Signal, QAbstractTableModel, QModelIndex, QTimer
 from PySide6.QtWidgets import (
 	QApplication,
 	QMainWindow,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 	QStatusBar,
 	QMessageBox,
 	QSpinBox,
+	QCheckBox,
 )
 from PySide6.QtGui import QColor
 
@@ -373,6 +374,14 @@ def parse_replay(path: str) -> ReplayRecord:
 	)
 
 
+def process_parse_task(path: str) -> Optional[ReplayRecord]:
+	# Top-level wrapper for ProcessPoolExecutor pickling
+	try:
+		return parse_replay(path)
+	except Exception:
+		return None
+
+
 def _get_default_sc2_dir() -> str:
 	base = os.path.expanduser("~")
 	doc = os.path.join(base, "Documents")
@@ -387,6 +396,10 @@ class MainWindow(QMainWindow):
 
 		self.records: List[ReplayRecord] = []
 		self.worker: Optional[ScanWorker] = None
+		self._pending: List[ReplayRecord] = []
+		self._flush_timer = QTimer(self)
+		self._flush_timer.setInterval(50)
+		self._flush_timer.timeout.connect(self._flush_pending)
 
 		root_widget = QWidget()
 		root_layout = QVBoxLayout(root_widget)
@@ -400,14 +413,17 @@ class MainWindow(QMainWindow):
 		btn_export = QPushButton("导出Excel")
 		self.spin_threads = QSpinBox()
 		self.spin_threads.setRange(1, 64)
-		default_threads = max(2, min(64, (os.cpu_count() or 4) * 2))
+		default_threads = max(2, min(61, (os.cpu_count() or 4) * 2))
 		self.spin_threads.setValue(default_threads)
+		self.chk_process = QCheckBox("多进程")
+		self.chk_process.setChecked(True)
 
 		toolbar.addWidget(QLabel("目录:"))
 		toolbar.addWidget(self.dir_edit, 1)
 		toolbar.addWidget(btn_browse)
 		toolbar.addWidget(QLabel("线程数:"))
 		toolbar.addWidget(self.spin_threads)
+		toolbar.addWidget(self.chk_process)
 		toolbar.addWidget(btn_scan)
 		toolbar.addWidget(btn_export)
 
@@ -445,10 +461,12 @@ class MainWindow(QMainWindow):
 
 		self.statusBar().showMessage("开始扫描…")
 		self.records = []
+		self._pending = []
 		self.model.setRecords(self.records)
 
 		max_workers = int(self.spin_threads.value())
-		self.worker = ScanWorker(dir_path, max_workers=max_workers)
+		use_processes = bool(self.chk_process.isChecked())
+		self.worker = ScanWorker(dir_path, max_workers=max_workers, use_processes=use_processes)
 		self.worker.progress.connect(lambda p: self.statusBar().showMessage(f"进度: {p}%"))
 		self.worker.message.connect(lambda m: self.statusBar().showMessage(m))
 		self.worker.item_parsed.connect(self.on_item_parsed)
@@ -456,10 +474,28 @@ class MainWindow(QMainWindow):
 		self.worker.start()
 
 	def on_item_parsed(self, record: ReplayRecord):
-		self.records.append(record)
-		self.model.appendRecord(record)
+		self._pending.append(record)
+		if not self._flush_timer.isActive():
+			self._flush_timer.start()
+
+	def _flush_pending(self):
+		if not self._pending:
+			self._flush_timer.stop()
+			return
+		self.table.setUpdatesEnabled(False)
+		# 每次刷新最多插入一定数量，避免一次操作过大
+		batch = 200
+		for _ in range(min(batch, len(self._pending))):
+			rec = self._pending.pop(0)
+			self.records.append(rec)
+			self.model.appendRecord(rec)
+		self.table.setUpdatesEnabled(True)
+		self.table.viewport().update()
+		if not self._pending:
+			self._flush_timer.stop()
 
 	def on_scan_finished(self, total: int):
+		self._flush_pending()
 		self.statusBar().showMessage(f"完成。共 {total} 个录像")
 
 	def on_double_click(self, index: QModelIndex):
@@ -506,10 +542,11 @@ class ScanWorker(QThread):
 	item_parsed = Signal(object)
 	finished_with = Signal(int)
 
-	def __init__(self, root_dir: str, max_workers: Optional[int] = None):
+	def __init__(self, root_dir: str, max_workers: Optional[int] = None, use_processes: bool = True):
 		super().__init__()
 		self.root_dir = root_dir
 		self.max_workers = max_workers or max(2, (os.cpu_count() or 4))
+		self.use_processes = use_processes
 
 	def run(self):  # type: ignore[override]
 		paths: List[str] = []
@@ -528,13 +565,18 @@ class ScanWorker(QThread):
 		self.message.emit(f"开始解析 {total} 个录像…")
 
 		def _task(p: str) -> Optional[ReplayRecord]:
-			try:
-				return parse_replay(p)
-			except Exception:
-				return None
+			# Not used anymore (kept for backward compatibility)
+			return None
 
-		with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
-			futures = [executor.submit(_task, p) for p in paths]
+		executor_cls = concurrent.futures.ProcessPoolExecutor if self.use_processes else concurrent.futures.ThreadPoolExecutor
+		workers = max(1, min(self.max_workers, len(paths)))
+		if self.use_processes:
+			workers = min(workers, 61)
+		with executor_cls(max_workers=workers) as executor:
+			if self.use_processes:
+				futures = [executor.submit(process_parse_task, p) for p in paths]
+			else:
+				futures = [executor.submit(parse_replay, p) for p in paths]
 			for future in concurrent.futures.as_completed(futures):
 				rec = future.result()
 				count_done += 1
